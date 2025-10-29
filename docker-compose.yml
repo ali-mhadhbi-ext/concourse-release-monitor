@@ -1,0 +1,56 @@
+version: '3.8'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_PASSWORD: concourse_pass
+      POSTGRES_USER: concourse_user
+      PGDATA: /database
+    volumes:
+      - concourse-db:/database
+    networks:
+      - concourse-net
+    restart: unless-stopped
+
+  concourse:
+    image: concourse/concourse:7.9
+    command: quickstart
+    privileged: true
+    depends_on: 
+      - concourse-db
+    ports:
+      - "8085:8080"
+    environment:
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_EXTERNAL_URL: http://localhost:8085
+      CONCOURSE_ADD_LOCAL_USER: admin:admin
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+      CONCOURSE_CLUSTER_NAME: development
+      CONCOURSE_WORKER_BAGGAGECLAIM_DRIVER: overlay
+      CONCOURSE_CLIENT_SECRET: Y29uY291cnNlLXdlYg==
+      CONCOURSE_TSA_CLIENT_SECRET: Y29uY291cnNlLXdvcmtlcg==
+      CONCOURSE_X_FRAME_OPTIONS: allow
+      CONCOURSE_CONTENT_SECURITY_POLICY: "*"
+      CONCOURSE_WORKER_CONTAINERD_DNS_SERVER: "8.8.8.8"
+      CONCOURSE_WORKER_RUNTIME: containerd
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - concourse-keys:/concourse-keys
+    networks:
+      - concourse-net
+    restart: unless-stopped
+
+volumes:
+  concourse-db:
+    driver: local
+  concourse-keys:
+    driver: local
+
+networks:
+  concourse-net:
+    driver: bridge

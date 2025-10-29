@@ -1,0 +1,313 @@
+resources:
+  # Déclenche toutes les 15 minutes
+  - name: release-timer
+    type: time
+    source:
+      interval: 15m
+
+  # Dernière release publique du dépôt
+  - name: external-secrets-release
+    type: github-release
+    source:
+      owner: ali-mhadhbi-ext
+      repository: external-secrets
+      access_token: ((github-token))
+      pre_release: false
+
+  # Code source du dépôt (utilisé pour les builds)
+  - name: external-secrets-source
+    type: git
+    source:
+      uri: https://github.com/ali-mhadhbi-ext/external-secrets.git
+      branch: main
+
+  # Image Docker Registry à publier si nécessaire (uses registry-image to avoid docker cleanup noise)
+  - name: dockerhub-image
+    type: registry-image
+    source:
+      repository: ((dockerhub-repository))
+      username: ((dockerhub-username))
+      password: ((dockerhub-password))
+
+jobs:
+  - name: check-latest-release
+    public: true
+    serial: true
+    plan:
+      # Vérification périodique
+      - get: release-timer
+        trigger: true
+
+      # Récupération de la dernière release (toujours, même si inchangée)
+      - get: external-secrets-release
+        trigger: false
+        version: every
+
+      # Extraction d'informations sur la release
+      - task: record-release-info
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: alpine
+              tag: latest
+          inputs:
+            - name: external-secrets-release
+          outputs:
+            - name: release-info
+          run:
+            path: sh
+            args:
+              - -exc
+              - |
+                TAG=$(cat external-secrets-release/tag)
+
+                NAME_FILE="external-secrets-release/name"
+                if [ -f "$NAME_FILE" ]; then
+                  NAME=$(cat "$NAME_FILE")
+                else
+                  NAME="$TAG"
+                fi
+
+                BODY_FILE="external-secrets-release/body"
+                if [ -f "$BODY_FILE" ]; then
+                  BODY=$(cat "$BODY_FILE")
+                else
+                  BODY=""
+                fi
+
+                PUBLISHED_FILE="external-secrets-release/published_at"
+                if [ -f "$PUBLISHED_FILE" ]; then
+                  PUBLISHED_AT=$(cat "$PUBLISHED_FILE")
+                else
+                  PUBLISHED_AT="unknown"
+                fi
+
+                {
+                  echo "tag=$TAG"
+                  echo "name=$NAME"
+                  echo "published_at=$PUBLISHED_AT"
+                } > release-info/metadata.env
+
+                printf '%s\n' "${BODY}" > release-info/notes.md
+
+                echo "✅ Release actuelle : $TAG"
+                echo "ℹ️  Informations enregistrées dans release-info/"
+
+      # Vérifie si l'image existe déjà sur Docker Hub
+      - task: check-dockerhub-tag
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: alpine/curl
+              tag: latest
+          inputs:
+            - name: external-secrets-release
+          outputs:
+            - name: check-result
+          params:
+            DOCKERHUB_REPOSITORY: ((dockerhub-repository))
+          run:
+            path: sh
+            args:
+              - -exc
+              - |
+                TAG=$(cat external-secrets-release/tag)
+                REPO="$DOCKERHUB_REPOSITORY"
+                REPO_LOWER=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
+                URL="https://hub.docker.com/v2/repositories/${REPO_LOWER}/tags/${TAG}"
+
+                mkdir -p check-result
+
+                STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL")
+
+                if [ "$STATUS" = "200" ]; then
+                  echo false > check-result/build-needed
+                  echo "ℹ️  Tag $TAG déjà présent sur Docker Hub (${REPO_LOWER})."
+                else
+                  echo true > check-result/build-needed
+                  echo "⚠️  Tag $TAG absent du repository (${REPO_LOWER}), build requis. (HTTP $STATUS)"
+                fi
+
+                exit 0
+
+      - load_var: build_needed
+        file: check-result/build-needed
+        format: json
+
+      - try:
+          do:
+            - task: guard-build-needed
+              config:
+                platform: linux
+                image_resource:
+                  type: docker-image
+                  source:
+                    repository: alpine
+                    tag: latest
+                inputs:
+                  - name: check-result
+                  - name: external-secrets-release
+                run:
+                  path: sh
+                  args:
+                    - -exc
+                    - |
+                      TAG=$(cat external-secrets-release/tag)
+                      SHOULD_BUILD=$(cat check-result/build-needed)
+
+                      if [ "$SHOULD_BUILD" != "true" ]; then
+                        echo "✅ Image ${TAG} déjà publiée, on saute le build."
+                        exit 1
+                      fi
+
+                      echo "🚀 Tag ${TAG} absent sur Docker Hub, lancement du build."
+
+            - get: external-secrets-source
+              trigger: false
+              params:
+                ref: external-secrets-release/tag
+
+            - task: build-binary
+              config:
+                platform: linux
+                image_resource:
+                  type: docker-image
+                  source:
+                    repository: golang
+                    tag: "1.25"
+                inputs:
+                  - name: external-secrets-source
+                  - name: external-secrets-release
+                outputs:
+                  - name: source-with-binary
+                caches:
+                  - path: go-cache
+                run:
+                  path: bash
+                  args:
+                    - -exc
+                    - |
+                      cd external-secrets-source
+                      TAG=$(cat ../external-secrets-release/tag)
+
+                      GO_CACHE_DIR="$(pwd)/../go-cache"
+                      mkdir -p "$GO_CACHE_DIR"
+                      export GOCACHE="$GO_CACHE_DIR"
+                      export GOMODCACHE="$GO_CACHE_DIR/mod"
+                      TMP_DIR="$GO_CACHE_DIR/tmp"
+                      mkdir -p "$TMP_DIR"
+                      export TMPDIR="$TMP_DIR"
+
+                      mkdir -p bin
+                      go mod download
+                      CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/external-secrets-linux-amd64 main.go
+                      echo "✅ Binaire construit: bin/external-secrets-linux-amd64"
+
+                      DEST="$(pwd)/../source-with-binary"
+                      mkdir -p "$DEST"
+                      # Clean existing contents inside the output mount (cannot remove the mount itself)
+                      find "$DEST" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+                      cp -a . "$DEST/"
+                      echo "$TAG" > "$DEST/tag"
+                      echo "ℹ️  Contexte Docker préparé dans source-with-binary/"
+
+            - task: build-docker-image
+              privileged: true
+              config:
+                platform: linux
+                image_resource:
+                  type: docker-image
+                  source:
+                    repository: concourse/oci-build-task
+                    tag: latest
+                inputs:
+                  - name: source-with-binary
+                outputs:
+                  - name: image
+                params:
+                  CONTEXT: source-with-binary
+                  DOCKERFILE: source-with-binary/Dockerfile
+                run:
+                  path: build
+
+            # Préparer un fichier de tags (release + latest) pour registry-image
+            - task: prepare-tags
+              config:
+                platform: linux
+                image_resource:
+                  type: docker-image
+                  source:
+                    repository: alpine
+                    tag: latest
+                inputs:
+                  - name: source-with-binary
+                outputs:
+                  - name: push-meta
+                run:
+                  path: sh
+                  args:
+                    - -exc
+                    - |
+                      mkdir -p push-meta
+                      TAG=$(cat source-with-binary/tag)
+                      printf "%s\n%s\n" "$TAG" latest > push-meta/tags
+                      echo "📝 Tags prêts:" && cat push-meta/tags
+
+            # Push unique avec registry-image: image tar + liste de tags
+            - put: dockerhub-image
+              params:
+                image: image/image.tar
+                additional_tags: push-meta/tags
+
+  # Job manuel pour télécharger les assets de la release courante
+  - name: download-assets
+    public: true
+    plan:
+      - get: external-secrets-release
+        trigger: false
+        version: every
+
+      - task: fetch-assets
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: alpine
+              tag: latest
+          inputs:
+            - name: external-secrets-release
+          outputs:
+            - name: downloads
+          params:
+            GITHUB_TOKEN: ((github-token))
+          run:
+            path: sh
+            args:
+              - -exc
+              - |
+                apk add --no-cache curl jq
+                TAG=$(cat external-secrets-release/tag)
+                API_URL="https://api.github.com/repos/ali-mhadhbi-ext/external-secrets/releases/tags/$TAG"
+                echo "🔍 Récupération des assets pour $TAG"
+
+                curl -s -H "Authorization: token ${GITHUB_TOKEN}" "$API_URL" \
+                  | jq -r '.assets[]?.browser_download_url' > urls.txt
+
+                if [ ! -s urls.txt ]; then
+                  echo "ℹ️  Aucun asset pour cette release"
+                  exit 0
+                fi
+
+                mkdir -p downloads
+                while read -r URL; do
+                  FILE="downloads/$(basename "$URL")"
+                  echo "⬇️  $URL -> $FILE"
+                  curl -L -H "Authorization: token ${GITHUB_TOKEN}" -o "$FILE" "$URL"
+                done < urls.txt
+
+                echo "✅ Téléchargement terminé (downloads/)"
